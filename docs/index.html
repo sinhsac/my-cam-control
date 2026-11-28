@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My Cam Control — RTSP Discovery, Action Queue &amp; Timelapse Guide</title>
+  <meta name="description" content="Complete setup and operations guide for My Cam Control: Python EZVIZ/RTSP LAN camera discovery, MySQL action queue, frame sharpness validation, and FFmpeg H.264/H.265 timelapse worker." />
+  <link rel="stylesheet" href="https://sinhsac.github.io/assets/shared.css" />
+  <script>
+    (function(){try{var t=localStorage.getItem("sinhsac-theme");if(t==="dark"||(!t&&matchMedia("(prefers-color-scheme:dark)").matches))document.documentElement.setAttribute("data-theme","dark");}catch(e){}})();
+  </script>
+</head>
+<body data-page="guide" data-current-repo="my-cam-control">
+  <header id="site-header"></header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar"></aside>
+
+    <main class="docs-main">
+      <div class="doc-hero">
+        <div class="doc-breadcrumbs">
+          <a href="https://sinhsac.github.io/">sinhsac.github.io</a>
+          <span>/</span>
+          <span>my-cam-control</span>
+        </div>
+        <h1>My Cam Control</h1>
+        <p class="doc-lead">
+          Python automation toolkit for <strong>EZVIZ &amp; RTSP IP camera discovery</strong>, MySQL-backed inventory &amp; action queueing, sharpness-based frame validation, and resilient <strong>FFmpeg H.264/H.265 timelapse recording</strong>.
+        </p>
+        <div class="doc-badges">
+          <span class="pill">Python 3.10+</span>
+          <span class="pill">FFmpeg · H.264 / H.265</span>
+          <span class="pill">MySQL 8.0+</span>
+          <span class="pill">EZVIZ &amp; RTSP</span>
+          <span class="pill">MIT License</span>
+        </div>
+        <div class="doc-hero-actions">
+          <a class="btn btn-primary" href="#setup">Setup Guide ↓</a>
+          <a class="btn" href="#timelapse-worker">Timelapse Worker ↓</a>
+          <a class="btn" href="https://github.com/sinhsac/my-cam-control" target="_blank" rel="noopener">GitHub Repository ↗</a>
+        </div>
+      </div>
+
+      <article class="doc-article" id="doc-content">
+        <h2>Key Capabilities</h2>
+        <ul>
+          <li><strong>Concurrent LAN Discovery &amp; ARP Mapping (<code>IPHelper.py</code>):</strong> Scans the local IPv4 subnet (default <code>192.168.1.0/24</code>) on RTSP port <code>554</code> using <code>ThreadPoolExecutor</code>, resolves MAC addresses via <code>arp -a</code>, and caches results in <code>cam_info.json</code> for 1 hour.</li>
+          <li><strong>MySQL Camera Inventory &amp; Action Queue (<code>DbHelper.py</code>, <code>main.py</code>):</strong> Upserts discovered cameras into <code>xcam_cameras</code> and continuously polls <code>xcam_actions</code> for <code>pending</code> jobs, tracking status transitions (<code>pending</code> → <code>in_progress</code> → <code>done</code> / <code>failed</code>).</li>
+          <li><strong>3-Strategy Resilient Frame Capture (<code>CamHelper.py</code>):</strong> Tests RTSP health via FFmpeg and automatically falls back across TCP MJPEG, UDP MJPEG, and TCP <code>+genpts</code> / <code>yuv420p</code>.</li>
+          <li><strong>Frame Quality &amp; Sharpness Selection:</strong> Rejects corrupted, undersized, or dark/blank frames using Pillow, and selects the sharpest shot from bursts via NumPy gradient variance.</li>
+          <li><strong>FFmpeg Timelapse Worker (<code>EzvizCam.py</code>):</strong> Captures scheduled snapshots at <code>480p</code>, <code>720p</code>, or <code>1080p</code>, keeps rolling frame backups (latest 100), enforces free disk thresholds, and encodes MP4 videos with <code>libx264</code> or <code>libx265</code> + <code>+faststart</code>.</li>
+        </ul>
+
+        <h2>Prerequisites</h2>
+        <ul>
+          <li><strong>Python 3.10+</strong> (<code>numpy</code>, <code>pillow</code>, <code>requests</code>, <code>mysql-connector-python</code>)</li>
+          <li><strong>FFmpeg</strong> installed and available on your system <code>PATH</code></li>
+          <li><strong>MySQL 8.0+</strong> (or compatible InnoDB server)</li>
+          <li>Host OS <code>arp</code> CLI utility for IP-to-MAC resolution</li>
+        </ul>
+
+        <h2 id="setup">Setup &amp; Configuration</h2>
+        <h3>1. Clone and Install Dependencies</h3>
+        <pre><code>git clone https://github.com/sinhsac/my-cam-control.git
+cd my-cam-control
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt</code></pre>
+
+        <h3>2. Import the MySQL Schema</h3>
+        <pre><code>mysql -u &lt;user&gt; -p &lt;database_name&gt; &lt; db.sql</code></pre>
+        <p>This creates two tables: <code>xcam_cameras</code> (camera inventory &amp; credentials) and <code>xcam_actions</code> (queued command jobs).</p>
+
+        <h3>3. Configure MySQL Credentials</h3>
+        <p>Run <code>python main.py</code> once to scaffold <code>~/.mycamcontrol/</code>, then edit <code>~/.mycamcontrol/config/sys_config.json</code>:</p>
+        <pre><code>{
+  "db_host": "127.0.0.1",
+  "db_port": "3306",
+  "db_user": "root",
+  "db_password": "your_password",
+  "db_name": "your_database"
+}</code></pre>
+
+        <h3>4. Start the Main Discovery &amp; Action Worker</h3>
+        <pre><code>python main.py</code></pre>
+
+        <h3>Queueing a Camera Health Check (<code>check_config</code>)</h3>
+        <p>After populating <code>username</code> and <code>password</code> for a camera row in <code>xcam_cameras</code>, queue an action:</p>
+        <pre><code>INSERT INTO xcam_actions (command, additions, status)
+VALUES ('check_config', '{"mac_addresses": ["aa-bb-cc-dd-ee-ff"]}', 'pending');</code></pre>
+
+        <div class="callout">
+          <div class="callout-title">Implemented Action Handlers</div>
+          <p><code>DbHelper.ActionType</code> defines constants for <code>check_config</code>, <code>capture_image</code>, <code>capture_and_stitch</code>, and <code>start_recording</code>. Out of the box, <code>main.py</code> executes the <code>check_config</code> RTSP verification handler and can be extended for custom action types.</p>
+        </div>
+
+        <h2 id="timelapse-worker">Running the FFmpeg Timelapse Worker</h2>
+        <p>Configure your RTSP stream, interval, resolution, and codec in <code>~/.mycamcontrol/config/config.json</code>:</p>
+        <pre><code>{
+  "rtsp_url": "rtsp://admin:password@192.168.1.100:554/h264/ch1/main/av_stream",
+  "interval": 10,
+  "quality": "720p",
+  "output_fps": 15,
+  "codec": "h264",
+  "disk_warning_threshold": 1024
+}</code></pre>
+
+        <p>Control the recording session via <code>~/.mycamcontrol/config/control.json</code>:</p>
+        <pre><code>{
+  "status": "start",
+  "current_video": "timelapse_session.mp4",
+  "processing": false
+}</code></pre>
+
+        <p>Launch the worker:</p>
+        <pre><code>python -c "from EzvizCam import TimelapseWorker; TimelapseWorker().run()"</code></pre>
+        <p>When you change <code>"status"</code> to <code>"stop"</code> in <code>control.json</code> (or press <code>Ctrl+C</code> / send <code>SIGTERM</code>), the worker cleanly compiles all captured session frames into <code>~/.mycamcontrol/videos/timelapse_session.mp4</code>.</p>
+
+        <h2>Runtime Workspace Layout</h2>
+        <pre><code>~/.mycamcontrol/
+├── config/
+│   ├── sys_config.json  # MySQL connection settings
+│   ├── cam_info.json    # Cached LAN discovery results (1-hour TTL)
+│   ├── config.json      # TimelapseWorker RTSP URL, interval, FPS, codec
+│   └── control.json     # Runtime start/stop &amp; output video state
+├── frames/              # Active session JPEGs (frame_000001.jpg, ...)
+├── backups/             # Rolling frame backups (latest 100 retained)
+├── videos/              # Encoded MP4 timelapse videos
+└── logs/
+    └── app.log          # Worker logs</code></pre>
+      </article>
+
+      <div id="doc-footer-nav"></div>
+    </main>
+
+    <aside id="docs-toc"></aside>
+  </div>
+
+  <footer id="site-footer"></footer>
+
+  <script src="https://sinhsac.github.io/data/projects.js"></script>
+  <script src="https://sinhsac.github.io/assets/guide-shell.js"></script>
+</body>
+</html>
